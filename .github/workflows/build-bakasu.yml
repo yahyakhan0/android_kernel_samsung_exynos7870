@@ -210,6 +210,7 @@ jobs:
           export ANDROID_PLATFORM_VERSION=10
 
           make O=out HOSTCFLAGS="-O2 -fcommon" exynos7870-j7y17lte_defconfig
+          sed -i '/^CONFIG_CRYPTO_FIPS=/d; /^CONFIG_CRYPTO_POST_LATE_INIT_SYNC=/d' out/.config
 
           cat << 'EOF' >> out/.config
           CONFIG_LOCALVERSION="-SIMPLE-KERNEL-BakaSU"
@@ -222,10 +223,12 @@ jobs:
           # CONFIG_KSU_TRACEPOINT_HOOK is not set
           # CONFIG_KSU_SUSFS is not set
           # CONFIG_KSU_DEBUG is not set
+          # CONFIG_CRYPTO_FIPS is not set
+          # CONFIG_CRYPTO_POST_LATE_INIT_SYNC is not set
           EOF
 
           make O=out HOSTCFLAGS="-O2 -fcommon" olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_LOCALVERSION" out/.config
+          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_LOCALVERSION|CONFIG_CRYPTO_FIPS|CONFIG_CRYPTO_POST" out/.config
 
           make O=out HOSTCFLAGS="-O2 -fcommon" -j"$(nproc)"
           ls -lh out/arch/arm64/boot/
