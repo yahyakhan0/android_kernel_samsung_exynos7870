@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential cpio curl flex \
+            bc bison build-essential ccache cpio curl flex \
             libelf-dev libssl-dev python2 python3 tar unzip wget xz-utils zip
           if ! command -v python >/dev/null 2>&1; then
             sudo ln -sf /usr/bin/python2 /usr/bin/python
