@@ -21,15 +21,31 @@ jobs:
             sudo ln -sf /usr/bin/python2 /usr/bin/python
           fi
 
-      - name: Download Linaro GCC 7.5.0 toolchain
+      - name: Download GCC toolchain
         run: |
           mkdir -p "$GITHUB_WORKSPACE/toolchain"
-          URL1="https://releases.linaro.org/components/toolchain/binaries/7.5-2019.12/aarch64-linux-gnu/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
-          URL2="https://huggingface.co/csukuangfj/sherpa-ncnn-toolchains/resolve/main/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
-          curl -fL "$URL1" -o toolchain.tar.xz || curl -fL "$URL2" -o toolchain.tar.xz
-          tar -xf toolchain.tar.xz --strip-components=1 -C "$GITHUB_WORKSPACE/toolchain"
-          rm -f toolchain.tar.xz
-          "$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-gcc" --version
+          HF_URL="https://huggingface.co/csukuangfj/sherpa-ncnn-toolchains/resolve/main/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
+          LINARO_URL="https://releases.linaro.org/components/toolchain/binaries/7.5-2019.12/aarch64-linux-gnu/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
+
+          downloaded=0
+          for url in "$HF_URL" "$LINARO_URL"; do
+            rm -f toolchain.tar.xz
+            if curl -fL "$url" -o toolchain.tar.xz && xz -t toolchain.tar.xz 2>/dev/null; then
+              tar -xf toolchain.tar.xz --strip-components=1 -C "$GITHUB_WORKSPACE/toolchain"
+              rm -f toolchain.tar.xz
+              echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-" >> "$GITHUB_ENV"
+              "$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-gcc" --version
+              downloaded=1
+              break
+            fi
+          done
+
+          if [ "$downloaded" -eq 0 ]; then
+            echo "Falling back to LineageOS GCC 4.9..."
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 "$GITHUB_WORKSPACE/toolchain-49"
+            echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain-49/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+            "$GITHUB_WORKSPACE/toolchain-49/bin/aarch64-linux-android-gcc" --version
+          fi
 
       - name: Setup BakaSU
         run: |
@@ -190,7 +206,6 @@ jobs:
         run: |
           export ARCH=arm64
           export SUBARCH=arm64
-          export CROSS_COMPILE="$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-"
           export ANDROID_MAJOR_VERSION=q
           export ANDROID_PLATFORM_VERSION=10
 
