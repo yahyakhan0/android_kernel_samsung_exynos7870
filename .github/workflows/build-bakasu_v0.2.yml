@@ -1,0 +1,335 @@
+name: Build j7y17lte SimpleKernel + BakaSU
+
+on:
+  workflow_dispatch:
+    inputs:
+      bakasu_ref:
+        description: BakaSU branch, tag or commit
+        default: main
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout simple_q_enforcing
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex \
+            libelf-dev libssl-dev python3 tar unzip wget xz-utils zip
+
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: Download GCC toolchain
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/toolchain"
+          HF_URL="https://huggingface.co/csukuangfj/sherpa-ncnn-toolchains/resolve/main/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
+          ARM_URL="https://developer.arm.com/-/cdn-downloads/permalink/legacy-linaro-gnu-toolchains/7.5-2019.12/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
+
+          downloaded=0
+          for url in "$HF_URL" "$ARM_URL"; do
+            rm -f toolchain.tar.xz
+            if curl -fL --retry 3 "$url" -o toolchain.tar.xz && xz -t toolchain.tar.xz 2>/dev/null; then
+              tar -xf toolchain.tar.xz --strip-components=1 -C "$GITHUB_WORKSPACE/toolchain"
+              rm -f toolchain.tar.xz
+              echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-" >> "$GITHUB_ENV"
+              "$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-gcc" --version
+              downloaded=1
+              break
+            fi
+          done
+
+          if [ "$downloaded" -eq 0 ]; then
+            echo "Falling back to LineageOS GCC 4.9..."
+            git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 "$GITHUB_WORKSPACE/toolchain-49"
+            echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain-49/bin/aarch64-linux-android-" >> "$GITHUB_ENV"
+            "$GITHUB_WORKSPACE/toolchain-49/bin/aarch64-linux-android-gcc" --version
+          fi
+
+      - name: Setup BakaSU
+        env:
+          BAKASU_REF: ${{ inputs.bakasu_ref }}
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@localhost"
+          git clone https://github.com/Baka-SU/BakaSU KernelSU
+          sh KernelSU/kernel/setup.sh main
+          git -C KernelSU checkout "$BAKASU_REF"
+
+      - name: Apply BakaSU Manual Hooks (3.18.140)
+        run: |
+          python3 - << 'PYEOF'
+          import re
+          from pathlib import Path
+
+          def sub_once(path, pattern, repl, flags=0):
+              p = Path(path)
+              text = p.read_text()
+              new_text, n = re.subn(pattern, repl, text, count=1, flags=flags)
+              assert n == 1, f"Pattern failed in {path}: {pattern}"
+              p.write_text(new_text)
+
+          # 1. fs/exec.c
+          sub_once(
+              "fs/exec.c",
+              r"(static int do_execve_common\(struct filename \*filename,\s+"
+              r"struct user_arg_ptr argv,\s+"
+              r"struct user_arg_ptr envp\)\s*\{\s+"
+              r"struct linux_binprm \*bprm;\s+"
+              r"struct file \*file;\s+"
+              r"struct files_struct \*displaced;\s+"
+              r"int retval;)",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+              "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
+              "\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n"
+              "#endif\n\n"
+              r"\1"
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tint ksu_fd = AT_FDCWD;\n"
+              "\tint ksu_flags = 0;\n\n"
+              "\tksu_handle_execveat(&ksu_fd, &filename, &argv, &envp, &ksu_flags);\n"
+              "#endif",
+          )
+
+          sub_once(
+              "fs/exec.c",
+              r"(\tputname\(filename\);\s+if \(displaced\)\s+put_files_struct\(displaced\);\s+return retval;)",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_post_execveat(&ksu_fd, &filename, &argv, &envp, &ksu_flags, &retval);\n"
+              "#endif\n"
+              r"\1",
+          )
+
+          sub_once(
+              "fs/exec.c",
+              r"(out_ret:\s+)(putname\(filename\);\s+return retval;)",
+              r"\1"
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_post_execveat(&ksu_fd, &filename, &argv, &envp, &ksu_flags, &retval);\n"
+              "#endif\n\t"
+              r"\2",
+          )
+
+          # 2. fs/open.c
+          sub_once(
+              "fs/open.c",
+              r"(SYSCALL_DEFINE3\(faccessat, int, dfd, const char __user \*, filename, int, mode\)\s*\{.*?unsigned int lookup_flags = LOOKUP_FOLLOW;)",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+              "\t\t\t\tint *mode, int *flags);\n"
+              "#endif\n\n"
+              r"\1"
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+              "#endif",
+              flags=re.DOTALL,
+          )
+
+          # 3. fs/stat.c
+          sub_once(
+              "fs/stat.c",
+              r"(#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\))",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user,\n"
+              "\t\t\t\tint *flags);\n"
+              "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n"
+              "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
+              "extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n"
+              "#endif\n"
+              "#endif\n\n"
+              r"\1",
+          )
+
+          sub_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE4\(newfstatat, int, dfd, const char __user \*, filename,\s+struct stat __user \*, statbuf, int, flag\)\s*\{\s+struct kstat stat;\s+int error;)",
+              r"\1"
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+              "#endif",
+          )
+
+          sub_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE2\(newfstat, unsigned int, fd, struct stat __user \*, statbuf\)\s*\{.*?)(return error;)",
+              r"\1"
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_newfstat_ret(&fd, &statbuf);\n"
+              "#endif\n\t"
+              r"\2",
+              flags=re.DOTALL,
+          )
+
+          sub_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE2\(fstat64, unsigned long, fd, struct stat64 __user \*, statbuf\)\s*\{.*?)(return error;)",
+              r"\1"
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_fstat64_ret(&fd, &statbuf);\n"
+              "#endif\n\t"
+              r"\2",
+              flags=re.DOTALL,
+          )
+
+          sub_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE4\(fstatat64, int, dfd, const char __user \*, filename,\s+struct stat64 __user \*, statbuf, int, flag\)\s*\{\s+struct kstat stat;\s+int error;)",
+              r"\1"
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+              "#endif",
+          )
+
+          # 4. kernel/reboot.c
+          sub_once(
+              "kernel/reboot.c",
+              r"(SYSCALL_DEFINE4\(reboot, int, magic1, int, magic2, unsigned int, cmd,\s+void __user \*, arg\)\s*\{.*?int ret = 0;)",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+              "#endif\n\n"
+              r"\1"
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+              "#endif",
+              flags=re.DOTALL,
+          )
+
+          print("All hooks applied cleanly!")
+          PYEOF
+          git diff fs/ kernel/reboot.c
+
+      - name: Configure and Compile Kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export ANDROID_MAJOR_VERSION=q
+          export ANDROID_PLATFORM_VERSION=10
+          export CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE=1G
+
+          make O=out HOSTCFLAGS="-O2 -fcommon" exynos7870-j7y17lte_defconfig
+          sed -i '/^CONFIG_CRYPTO_FIPS=/d; /^CONFIG_CRYPTO_POST_LATE_INIT_SYNC=/d' out/.config
+
+          cat << 'EOF' >> out/.config
+          CONFIG_LOCALVERSION="-SIMPLE-KERNEL-BakaSU"
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+          CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
+          # CONFIG_KSU_TRACEPOINT_HOOK is not set
+          # CONFIG_KSU_SUSFS is not set
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_CRYPTO_FIPS is not set
+          # CONFIG_CRYPTO_POST_LATE_INIT_SYNC is not set
+          EOF
+
+          make O=out HOSTCFLAGS="-O2 -fcommon" olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_LOCALVERSION|CONFIG_CRYPTO_FIPS|CONFIG_CRYPTO_POST" out/.config
+
+          make O=out HOSTCFLAGS="-O2 -fcommon" -j"$(nproc)"
+          ls -lh out/arch/arm64/boot/
+          ccache -s
+
+      - name: Name the build
+        run: |
+          cfg=out/.config
+          kver=$(make -s kernelversion)
+          src=$(git rev-parse --short=7 HEAD)
+          ksu_tag=$(git -C KernelSU describe --abbrev=0 --tags)
+          ksu_sha=$(git -C KernelSU rev-parse --short=8 HEAD)
+          ksu_code=$(grep -m1 -oP 'DKSU_VERSION=\K[0-9]+' out/drivers/kernelsu/core/.init.o.cmd)
+          gccv=$("${CROSS_COMPILE}gcc" -dumpversion)
+
+          selinux=""
+          if grep -q '^CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE=y' "$cfg"; then
+            selinux=-enforcing
+          fi
+          susfs=noSUSFS
+          if grep -q '^CONFIG_KSU_SUSFS=y' "$cfg"; then
+            susfs=SUSFS-$(grep -oP '^#define SUSFS_VERSION "\K[^"]+' include/linux/susfs.h)
+          fi
+          nomount=""
+          if grep -q '^CONFIG_NOMOUNT=y' "$cfg"; then
+            nomount=_NoMount
+          fi
+
+          artifact="SimpleKernel-${kver}-j7y17lte-Q${selinux}_BakaSU-${ksu_tag}-${ksu_code}-${ksu_sha}_${susfs}${nomount}_gcc${gccv}_src-${src}"
+          echo "ARTIFACT=$artifact" >> "$GITHUB_ENV"
+          echo "$artifact"
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          git clone https://github.com/osm0sis/AnyKernel3 ak3
+          git -C ak3 checkout 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+          rm -rf ak3/.git ak3/README.md ak3/ramdisk/* ak3/patch/* ak3/modules/*
+          cp out/arch/arm64/boot/Image ak3/Image
+
+          cat << 'EOF' > ak3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=SimpleKernel-BakaSU for j7y17lte
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=j7y17lte
+          device.name2=j7y17ltexx
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          ### AnyKernel install
+          block=auto;
+          BLOCK=auto;
+          is_slot_device=0;
+          IS_SLOT_DEVICE=0;
+          ramdisk_compression=auto;
+          RAMDISK_COMPRESSION=auto;
+          patch_vbmeta_flag=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          sed -i "s/^kernel.string=.*/kernel.string=$ARTIFACT/" ak3/anykernel.sh
+
+          mkdir -p artifacts
+          (cd ak3 && zip -r9 "$GITHUB_WORKSPACE/artifacts/$ARTIFACT.zip" . -x "*placeholder")
+          cp out/arch/arm64/boot/Image "artifacts/$ARTIFACT.Image"
+          ls -lh artifacts/
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/${{ env.ARTIFACT }}.zip
+          archive: false
+
+      - name: Upload raw Image
+        uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/${{ env.ARTIFACT }}.Image
+          archive: false
