@@ -1,4 +1,4 @@
-name: Build j7y17lte SimpleKernel + BakaSU
+name: Build j7y17lte SimpleKernel + BakaSU v0.2
 
 on:
   workflow_dispatch:
