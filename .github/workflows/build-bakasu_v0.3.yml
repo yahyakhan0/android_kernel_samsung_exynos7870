@@ -227,12 +227,19 @@ jobs:
           export SUBARCH=arm64
           export ANDROID_MAJOR_VERSION=q
           export ANDROID_PLATFORM_VERSION=10
+          export LOCALVERSION=""
+          export KBUILD_BUILD_USER="build"
+          export KBUILD_BUILD_HOST="buildhost"
           export CCACHE_DIR="$HOME/.cache/ccache" CCACHE_MAXSIZE=1G
 
-          make O=out HOSTCFLAGS="-O2 -fcommon" exynos7870-j7y17lte_defconfig
+          # Ensure scripts/setlocalversion never appends -g<sha>-dirty or +
+          : > .scmversion
+
+          make O=out HOSTCFLAGS="-O2 -fcommon" LOCALVERSION="" exynos7870-j7y17lte_defconfig
           sed -i \
             -e '/^CONFIG_LOCALVERSION=/d' \
             -e '/^# CONFIG_LOCALVERSION/d' \
+            -e '/^CONFIG_LOCALVERSION_AUTO=/d' \
             -e '/^CONFIG_KSU/d' \
             -e '/^# CONFIG_KSU/d' \
             -e '/^CONFIG_CRYPTO_FIPS=/d' \
@@ -242,7 +249,8 @@ jobs:
             out/.config
 
           cat << 'EOF' >> out/.config
-          CONFIG_LOCALVERSION="-SIMPLE-KERNEL-BakaSU"
+          CONFIG_LOCALVERSION=""
+          # CONFIG_LOCALVERSION_AUTO is not set
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_HOOK=y
           CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
@@ -256,14 +264,19 @@ jobs:
           # CONFIG_CRYPTO_POST_LATE_INIT_SYNC is not set
           EOF
 
-          make O=out HOSTCFLAGS="-O2 -fcommon" olddefconfig
+          make O=out HOSTCFLAGS="-O2 -fcommon" LOCALVERSION="" olddefconfig
           grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_LOCALVERSION|CONFIG_CRYPTO_FIPS|CONFIG_CRYPTO_POST" out/.config
           grep -q '^CONFIG_KSU=y$' out/.config
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
           grep -q '^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y$' out/.config
           ! grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y$' out/.config
+          ! grep -q '^CONFIG_LOCALVERSION_AUTO=y$' out/.config
 
-          make O=out HOSTCFLAGS="-O2 -fcommon" -j"$(nproc)"
+          make O=out HOSTCFLAGS="-O2 -fcommon" LOCALVERSION="" -j"$(nproc)"
+          kver=$(make -s kernelversion)
+          krel=$(cat out/include/config/kernel.release)
+          echo "Kernel release (uname -r): $krel"
+          test "$krel" = "$kver"
           test -s out/arch/arm64/boot/Image
           ls -lh out/arch/arm64/boot/
           ccache -s
