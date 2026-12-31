@@ -3,42 +3,42 @@ name: Build j7y17lte SimpleKernel + BakaSU
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout simple_q_enforcing
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             bc bison build-essential ccache cpio curl flex \
-            libelf-dev libssl-dev python2 python3 tar unzip wget xz-utils zip
-          if ! command -v python >/dev/null 2>&1; then
-            sudo ln -sf /usr/bin/python2 /usr/bin/python
-          fi
+            libelf-dev libssl-dev python3 tar unzip wget xz-utils zip
 
       - name: Download GCC toolchain
         run: |
           mkdir -p "$GITHUB_WORKSPACE/toolchain"
           HF_URL="https://huggingface.co/csukuangfj/sherpa-ncnn-toolchains/resolve/main/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
-          LINARO_URL="https://releases.linaro.org/components/toolchain/binaries/7.5-2019.12/aarch64-linux-gnu/gcc-linaro-7.5.0-2019.12-x86_64_aarch64-linux-gnu.tar.xz"
 
           downloaded=0
-          for url in "$HF_URL" "$LINARO_URL"; do
+          rm -f toolchain.tar.xz
+          if curl -fL --retry 3 --retry-all-errors "$HF_URL" -o toolchain.tar.xz && xz -t toolchain.tar.xz; then
+            tar -xf toolchain.tar.xz --strip-components=1 -C "$GITHUB_WORKSPACE/toolchain"
             rm -f toolchain.tar.xz
-            if curl -fL "$url" -o toolchain.tar.xz && xz -t toolchain.tar.xz 2>/dev/null; then
-              tar -xf toolchain.tar.xz --strip-components=1 -C "$GITHUB_WORKSPACE/toolchain"
-              rm -f toolchain.tar.xz
-              echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-" >> "$GITHUB_ENV"
-              "$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-gcc" --version
-              downloaded=1
-              break
-            fi
-          done
+            echo "CROSS_COMPILE=$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-" >> "$GITHUB_ENV"
+            "$GITHUB_WORKSPACE/toolchain/bin/aarch64-linux-gnu-gcc" --version
+            downloaded=1
+          fi
 
           if [ "$downloaded" -eq 0 ]; then
             echo "Falling back to LineageOS GCC 4.9..."
@@ -53,6 +53,7 @@ jobs:
           git config --global user.email "ci@localhost"
           git clone https://github.com/Baka-SU/BakaSU KernelSU
           sh KernelSU/kernel/setup.sh main
+          echo "BakaSU HEAD: $(git -C KernelSU log -1 --oneline)"
 
       - name: Apply BakaSU Manual Hooks (3.18.140)
         run: |
@@ -210,7 +211,16 @@ jobs:
           export ANDROID_PLATFORM_VERSION=10
 
           make O=out HOSTCFLAGS="-O2 -fcommon" exynos7870-j7y17lte_defconfig
-          sed -i '/^CONFIG_CRYPTO_FIPS=/d; /^CONFIG_CRYPTO_POST_LATE_INIT_SYNC=/d' out/.config
+          sed -i \
+            -e '/^CONFIG_LOCALVERSION=/d' \
+            -e '/^# CONFIG_LOCALVERSION/d' \
+            -e '/^CONFIG_KSU/d' \
+            -e '/^# CONFIG_KSU/d' \
+            -e '/^CONFIG_CRYPTO_FIPS=/d' \
+            -e '/^# CONFIG_CRYPTO_FIPS/d' \
+            -e '/^CONFIG_CRYPTO_POST_LATE_INIT_SYNC=/d' \
+            -e '/^# CONFIG_CRYPTO_POST_LATE_INIT_SYNC/d' \
+            out/.config
 
           cat << 'EOF' >> out/.config
           CONFIG_LOCALVERSION="-SIMPLE-KERNEL-BakaSU"
@@ -229,13 +239,19 @@ jobs:
 
           make O=out HOSTCFLAGS="-O2 -fcommon" olddefconfig
           grep -E "CONFIG_KSU|CONFIG_KALLSYMS|CONFIG_LOCALVERSION|CONFIG_CRYPTO_FIPS|CONFIG_CRYPTO_POST" out/.config
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
+          grep -q '^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y$' out/.config
+          ! grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y$' out/.config
 
           make O=out HOSTCFLAGS="-O2 -fcommon" -j"$(nproc)"
+          test -s out/arch/arm64/boot/Image
           ls -lh out/arch/arm64/boot/
 
       - name: Package AnyKernel3 Zip
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          git clone https://github.com/osm0sis/AnyKernel3 ak3
+          git -C ak3 checkout 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
           rm -rf ak3/.git ak3/README.md ak3/ramdisk/* ak3/patch/* ak3/modules/*
           cp out/arch/arm64/boot/Image ak3/Image
 
@@ -277,10 +293,13 @@ jobs:
           mkdir -p artifacts
           (cd ak3 && zip -r9 "$GITHUB_WORKSPACE/artifacts/SimpleKernel-BakaSU-j7y17lte.zip" . -x "*placeholder")
           cp out/arch/arm64/boot/Image artifacts/Image
+          test -s artifacts/SimpleKernel-BakaSU-j7y17lte.zip
+          test -s artifacts/Image
           ls -lh artifacts/
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: j7y17lte-BakaSU-Kernel
           path: artifacts/
+          if-no-files-found: error
