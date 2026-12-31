@@ -427,4 +427,5 @@ void user_enable_single_step(struct task_struct *task)
 void user_disable_single_step(struct task_struct *task)
 {
 	clear_ti_thread_flag(task_thread_info(task), TIF_SINGLESTEP);
+	clear_regs_spsr_ss(task_pt_regs(task));
 }

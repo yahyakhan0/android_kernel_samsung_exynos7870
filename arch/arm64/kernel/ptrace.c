@@ -58,6 +58,8 @@
  */
 void ptrace_disable(struct task_struct *child)
 {
+	user_disable_single_step(child);
+	flush_ptrace_hw_breakpoint(child);
 }
 
 #ifdef CONFIG_HAVE_HW_BREAKPOINT
@@ -499,6 +501,10 @@ static int gpr_set(struct task_struct *target, const struct user_regset *regset,
 		return -EINVAL;
 
 	task_pt_regs(target)->user_regs = newregs;
+	if (test_ti_thread_flag(task_thread_info(target), TIF_SINGLESTEP))
+		user_rewind_single_step(target);
+	else
+		task_pt_regs(target)->pstate &= ~DBG_SPSR_SS;
 	return 0;
 }
 
